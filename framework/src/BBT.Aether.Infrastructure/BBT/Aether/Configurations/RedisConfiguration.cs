@@ -24,6 +24,11 @@ public class RedisConfiguration
     /// </summary>
     public int DefaultDatabase { get; set; } = 0;
     /// <summary>
+    /// Gets or sets the ACL user name for Redis (Redis 6+). Empty means the <c>default</c> user, which
+    /// is what a server configured with <c>requirepass</c> alone expects.
+    /// </summary>
+    public string User { get; set; } = "";
+    /// <summary>
     /// Gets or sets the password for Redis.
     /// </summary>
     public string Password { get; set; } = "";
@@ -88,6 +93,17 @@ public class SentinelConfig
     /// Gets or sets the list of sentinel endpoints.
     /// </summary>
     public List<string> Sentinels { get; set; } = new();
+    /// <summary>
+    /// Gets or sets the password of the Sentinel processes themselves (their own <c>requirepass</c>).
+    /// Empty means the Sentinels are reached with <see cref="RedisConfiguration.Password"/>, as before.
+    /// Sentinels commonly carry a password of their own, separate from the data nodes'.
+    /// </summary>
+    public string Password { get; set; } = "";
+    /// <summary>
+    /// Gets or sets the ACL user name for the Sentinel processes. Empty means
+    /// <see cref="RedisConfiguration.User"/>.
+    /// </summary>
+    public string User { get; set; } = "";
     /// <summary>
     /// Gets or sets the default database to use.
     /// </summary>
