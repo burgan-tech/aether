@@ -79,6 +79,18 @@ public class RedisDistributedCacheService(
 
             if (expiry.HasValue)
             {
+                if (expiry.Value <= TimeSpan.Zero)
+                {
+                    // The caller asked for an entry that is already dead (an absolute expiry in the
+                    // past, or a zero lifetime). Redis rejects a non-positive PX with an error, and
+                    // writing without a TTL would make it permanent — the opposite of the request —
+                    // so skip the write, as the Dapr provider does.
+                    _logger.LogDebug("Skipped caching key {Key}: requested expiry {Expiry} is not in the future", key, expiry);
+                    activity?.SetTag("cache.skipped", true);
+                    activity?.SetStatus(ActivityStatusCode.Ok);
+                    return;
+                }
+
                 activity?.SetTag("cache.ttl_seconds", (int)expiry.Value.TotalSeconds);
             }
 
