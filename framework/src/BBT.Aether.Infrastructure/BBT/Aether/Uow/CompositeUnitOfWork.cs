@@ -33,9 +33,10 @@ public sealed class CompositeUnitOfWork(
     IServiceProvider serviceProvider,
     IDomainEventDispatcher? eventDispatcher = null,
     AetherDomainEventOptions? domainEventOptions = null)
-    : IEfCoreUnitOfWork, ITransactionalRoot
+    : IEfCoreUnitOfWork, ITransactionalRoot, ITransactionalSectionSource
 {
     private readonly Dictionary<DbContextKey, DbContext> _contexts = new();
+    private readonly Dictionary<DbContextKey, Func<DbConnection>> _connectionFactories = new();
     private readonly List<PendingDomainEvent> _events = new();
     private readonly List<Func<IUnitOfWork, Task>> _completedHandlers = new();
     private readonly List<Func<IUnitOfWork, Exception?, Task>> _failedHandlers = new();
@@ -53,6 +54,7 @@ public sealed class CompositeUnitOfWork(
     private bool _failedHandlersInvoked;
     private bool _transactionCommitted;
     private Exception? _exception;
+    private TransactionalSection? _section;
 
     /// <summary>
     /// Gets the unique identifier for this unit of work.
@@ -205,8 +207,87 @@ public sealed class CompositeUnitOfWork(
             aether.LocalEventEnqueuer = new BufferEnqueuer(schema, _events);
         }
 
+        if (_section is not null)
+        {
+            try
+            {
+                await _section.EnlistAsync(key, context, configurator.CreateConnection, cancellationToken);
+            }
+            catch
+            {
+                await context.DisposeAsync();
+                throw;
+            }
+        }
+
         _contexts[key] = context;
+        _connectionFactories[key] = configurator.CreateConnection;
         return context;
+    }
+
+    /// <summary>
+    /// Begins a <see cref="ITransactionalSection"/>. On a non-transactional root the section opens
+    /// one connection and one transaction (with the first context it enlists) and enlists every
+    /// materialized context and every context created while it is open; completing it puts the
+    /// contexts back on their own pooled connections. On a transactional root the section joins
+    /// the root's transaction. One section at a time.
+    /// </summary>
+    public async Task<ITransactionalSection> BeginTransactionalSectionAsync(
+        IsolationLevel? isolationLevel = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfTerminal("begin a transactional section in");
+
+        if (!_isInitialized)
+        {
+            throw new InvalidOperationException(
+                "Cannot begin a transactional section in a unit of work that is not initialized.");
+        }
+
+        if (_section is not null)
+        {
+            throw new InvalidOperationException(
+                "A transactional section is already open in this unit of work; sections do not nest.");
+        }
+
+        var section = new TransactionalSection(
+            joined: _effectiveIsTransactional,
+            isolationLevel ?? _options.IsolationLevel ?? IsolationLevel.ReadCommitted,
+            SaveChangesAsync,
+            _events,
+            _completedHandlers,
+            completed =>
+            {
+                if (ReferenceEquals(_section, completed))
+                {
+                    _section = null;
+                }
+            });
+
+        if (!section.IsJoined && _contexts.Count > 0)
+        {
+            // Check every context before opening anything: a refusal leaves no connection behind.
+            section.Validate(_contexts.Select(pair => (pair.Key, pair.Value)).ToList());
+
+            _section = section;
+            try
+            {
+                foreach (var (key, context) in _contexts)
+                {
+                    await section.EnlistAsync(key, context, _connectionFactories[key], cancellationToken);
+                }
+            }
+            catch
+            {
+                await section.DisposeAsync();
+                throw;
+            }
+
+            return section;
+        }
+
+        _section = section;
+        return section;
     }
 
     /// <summary>
@@ -262,6 +343,12 @@ public sealed class CompositeUnitOfWork(
         {
             throw new InvalidOperationException(
                 "Unit of work has been aborted by an inner scope and cannot be committed.");
+        }
+
+        if (_section is not null)
+        {
+            throw new InvalidOperationException(
+                "Cannot commit a unit of work while a transactional section is open; commit or dispose the section first.");
         }
 
         try
@@ -530,6 +617,8 @@ public sealed class CompositeUnitOfWork(
             return;
         }
 
+        await DisposeOpenSectionAsync();
+
         if (_transaction is not null)
         {
             try
@@ -561,6 +650,8 @@ public sealed class CompositeUnitOfWork(
         // Set early: disposal must be a one-shot even if a step below throws, so a retry never
         // re-invokes failed/disposed handlers or double-releases resources.
         _isDisposed = true;
+
+        await DisposeOpenSectionAsync();
 
         if (!IsCompleted)
         {
@@ -639,6 +730,27 @@ public sealed class CompositeUnitOfWork(
         }
     }
 
+    private async Task DisposeOpenSectionAsync()
+    {
+        if (_section is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _section.DisposeAsync();
+        }
+        catch
+        {
+            // The section rolled back what it could; the root's own teardown must still run.
+        }
+        finally
+        {
+            _section = null;
+        }
+    }
+
     /// <summary>
     /// Registers a handler to be invoked after the unit of work completes successfully.
     /// </summary>
@@ -646,6 +758,7 @@ public sealed class CompositeUnitOfWork(
     {
         ThrowIfCannotRegisterHandler();
         _completedHandlers.Add(handler);
+        _section?.TrackCompletedHandler(handler);
         return new AetherSubscription<Func<IUnitOfWork, Task>>(_completedHandlers, handler);
     }
 

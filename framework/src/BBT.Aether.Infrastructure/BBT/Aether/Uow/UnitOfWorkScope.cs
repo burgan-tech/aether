@@ -1,4 +1,5 @@
 using System;
+using System.Data;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Uow.EntityFrameworkCore;
@@ -10,7 +11,7 @@ namespace BBT.Aether.Uow;
 /// Represents a unit of work scope that acts as a delegating wrapper over CompositeUnitOfWork.
 /// Manages ambient context and ensures proper cleanup.
 /// </summary>
-public sealed class UnitOfWorkScope : IEfCoreUnitOfWork
+public sealed class UnitOfWorkScope : IEfCoreUnitOfWork, ITransactionalSectionSource
 {
     private readonly CompositeUnitOfWork _root;
     private readonly IAmbientUnitOfWorkAccessor _accessor;
@@ -110,6 +111,16 @@ public sealed class UnitOfWorkScope : IEfCoreUnitOfWork
     {
         ThrowIfCannotWork();
         return _root.GetDbContextAsync<TDbContext>(schema, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Opens the section on the root this scope shares; see <see cref="CompositeUnitOfWork.BeginTransactionalSectionAsync"/>.</remarks>
+    public Task<ITransactionalSection> BeginTransactionalSectionAsync(
+        IsolationLevel? isolationLevel = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfCannotWork();
+        return _root.BeginTransactionalSectionAsync(isolationLevel, cancellationToken);
     }
 
     /// <inheritdoc />

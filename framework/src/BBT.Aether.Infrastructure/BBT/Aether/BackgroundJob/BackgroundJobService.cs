@@ -81,8 +81,53 @@ public sealed class BackgroundJobService(
     {
         var (enqueuedId, _) = await EnqueueCoreAsync(
             handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
-            directly, jobId, kind, deferArm: false, cancellationToken);
+            directly, jobId, kind, deferArm: false, insertOnly: jobId is null, cancellationToken);
         return enqueuedId;
+    }
+
+    /// <inheritdoc/>
+    public async Task<Guid> EnqueueNewAsync<TPayload>(
+        string handlerName,
+        string jobName,
+        TPayload payload,
+        string schedule,
+        Guid newJobId,
+        Dictionary<string, object>? metadata = null,
+        JobScheduleFailurePolicy? failurePolicyOptions = null,
+        bool directly = false,
+        JobKind? kind = null,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureNewJobId(newJobId);
+        var (enqueuedId, _) = await EnqueueCoreAsync(
+            handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
+            directly, newJobId, kind, deferArm: false, insertOnly: true, cancellationToken);
+        return enqueuedId;
+    }
+
+    /// <inheritdoc/>
+    public async Task<IBackgroundJobArmHandle> EnqueueNewWithDeferredArmAsync<TPayload>(
+        string handlerName,
+        string jobName,
+        TPayload payload,
+        string schedule,
+        Guid newJobId,
+        Dictionary<string, object>? metadata = null,
+        JobScheduleFailurePolicy? failurePolicyOptions = null,
+        JobKind? kind = null,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureNewJobId(newJobId);
+        var (deferredId, arm) = await EnqueueCoreAsync(
+            handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
+            directly: true, newJobId, kind, deferArm: true, insertOnly: true, cancellationToken);
+        return new DeferredArmHandle(deferredId, arm!);
+    }
+
+    private static void EnsureNewJobId(Guid newJobId)
+    {
+        if (newJobId == Guid.Empty)
+            throw new ArgumentException("A new job id cannot be empty.", nameof(newJobId));
     }
 
     /// <inheritdoc/>
@@ -102,7 +147,7 @@ public sealed class BackgroundJobService(
         // returned handle calls it, carrying the payload in memory so no re-read is needed either.
         var (deferredId, arm) = await EnqueueCoreAsync(
             handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
-            directly: true, jobId, kind, deferArm: true, cancellationToken);
+            directly: true, jobId, kind, deferArm: true, insertOnly: jobId is null, cancellationToken);
         return new DeferredArmHandle(deferredId, arm!);
     }
 
@@ -117,6 +162,7 @@ public sealed class BackgroundJobService(
         Guid? jobId,
         JobKind? kind,
         bool deferArm,
+        bool insertOnly,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(handlerName))
@@ -190,6 +236,15 @@ public sealed class BackgroundJobService(
             ExtraProperties = extraProperties
         };
 
+        // An immediate one-shot is stored Scheduled before its arm is known to have landed. Record WHEN
+        // it is due in NextRetryAt (same INSERT, no extra statement): if the arm is lost, the arming
+        // poller finds the row still Scheduled after that time and arms it again.
+        if (directly && effectiveKind == JobKind.OneShot && options.ScheduledRearmEnabled &&
+            JobDueTime.TryCompute(schedule, jobInfo.CreatedAt, out var dueAt))
+        {
+            jobInfo.NextRetryAt = dueAt;
+        }
+
         // TODO(jobs): thread failurePolicyOptions through the arming poller. The poller currently arms
         // with a default failure policy; the caller-supplied policy is not yet persisted/honored. Kept in
         // the signature so callers don't break and so a later task can wire it through ExtraProperties.
@@ -213,7 +268,7 @@ public sealed class BackgroundJobService(
         // transaction — a rollback discards the row). Otherwise open a short own transaction.
         if (uowManager.Current is { } ambient)
         {
-            await jobStore.SaveAsync(jobInfo, cancellationToken);
+            await PersistAsync(jobInfo, insertOnly, cancellationToken);
             if (directly && !deferArm)
                 ambient.OnCompleted(_ => ArmNowAsync(handlerName, jobName, schedule, payloadBytes,
                     failurePolicyOptions, effectiveJobId, CancellationToken.None));
@@ -229,7 +284,7 @@ public sealed class BackgroundJobService(
         {
             try
             {
-                await jobStore.SaveAsync(jobInfo, cancellationToken);
+                await PersistAsync(jobInfo, insertOnly, cancellationToken);
                 await uow.CommitAsync(cancellationToken);
             }
             catch (Exception ex)
@@ -250,6 +305,16 @@ public sealed class BackgroundJobService(
         activity?.SetStatus(ActivityStatusCode.Ok);
         return (effectiveJobId, armAction);
     }
+
+    /// <summary>
+    /// Writes the new row. An id this call generated, or one the caller declared new, cannot have a row,
+    /// so a store that supports it inserts without the by-id lookup of <see cref="IJobStore.SaveAsync"/>;
+    /// a duplicate then fails on the primary key at commit. A supplied id keeps the upsert.
+    /// </summary>
+    private Task PersistAsync(BackgroundJobInfo jobInfo, bool insertOnly, CancellationToken cancellationToken) =>
+        insertOnly && jobStore is IJobInsertStore insertStore
+            ? insertStore.InsertAsync(jobInfo, cancellationToken)
+            : jobStore.SaveAsync(jobInfo, cancellationToken);
 
     /// <summary>
     /// Closure-backed <see cref="IBackgroundJobArmHandle"/>. Holds the scheduler arguments captured at

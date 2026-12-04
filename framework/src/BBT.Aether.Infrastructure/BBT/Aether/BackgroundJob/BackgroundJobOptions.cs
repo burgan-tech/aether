@@ -58,6 +58,25 @@ public class BackgroundJobOptions
     /// and clears its arming fields (ArmingToken/ArmingUntil) without changing Status.
     /// Must be comfortably longer than one arming pass.</summary>
     public TimeSpan ArmingLeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Whether the arming poller also re-arms one-shot jobs that are still
+    /// <c>Scheduled</c> <see cref="ScheduledRearmGracePeriod"/> after they were due, i.e. jobs whose
+    /// immediate (<c>directly: true</c>) arm never reached the scheduler. Default <c>true</c>.
+    /// When <c>false</c>, the poller ignores Scheduled rows and immediate enqueues store the row exactly
+    /// as before (<c>NextRetryAt</c> = enqueue time).
+    /// </summary>
+    public bool ScheduledRearmEnabled { get; set; } = true;
+
+    /// <summary>
+    /// How long after its due time a one-shot job may stay <c>Scheduled</c> before the poller treats
+    /// its arm as lost and arms it again. Keep it well above scheduler delivery latency plus delivery
+    /// retries. Default 5 minutes.
+    /// </summary>
+    public TimeSpan ScheduledRearmGracePeriod { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Max overdue Scheduled jobs examined per poller run. Default 100.</summary>
+    public int ScheduledRearmBatchSize { get; set; } = 100;
 }
 
 /// <summary>
