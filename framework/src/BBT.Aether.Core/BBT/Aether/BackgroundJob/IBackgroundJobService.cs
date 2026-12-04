@@ -130,4 +130,48 @@ public interface IBackgroundJobService
         Guid? jobId = null,
         BBT.Aether.Domain.Entities.JobKind? kind = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// <see cref="EnqueueAsync{TPayload}"/> for a job whose id the caller has just generated and
+    /// guarantees to be new. The row is inserted without the by-id lookup that makes
+    /// <see cref="EnqueueAsync{TPayload}"/> with a supplied <c>jobId</c> an upsert. An id that already
+    /// has a row is not updated: the unit of work's commit fails on the primary key.
+    /// </summary>
+    /// <remarks>
+    /// Use <see cref="EnqueueAsync{TPayload}"/> with <c>jobId</c> when the same id can be enqueued again
+    /// (a redelivered message, a relay). Without a <c>jobId</c>, <see cref="EnqueueAsync{TPayload}"/>
+    /// generates the id and already inserts without a lookup. Implementations that do not distinguish the
+    /// two fall back to <see cref="EnqueueAsync{TPayload}"/> (an upsert).
+    /// </remarks>
+    Task<Guid> EnqueueNewAsync<TPayload>(
+        string handlerName,
+        string jobName,
+        TPayload payload,
+        string schedule,
+        Guid newJobId,
+        Dictionary<string, object>? metadata = null,
+        JobScheduleFailurePolicy? failurePolicyOptions = null,
+        bool directly = false,
+        BBT.Aether.Domain.Entities.JobKind? kind = null,
+        CancellationToken cancellationToken = default)
+        => EnqueueAsync(handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
+            directly, newJobId, kind, cancellationToken);
+
+    /// <summary>
+    /// <see cref="EnqueueWithDeferredArmAsync{TPayload}"/> for a job whose id the caller has just
+    /// generated and guarantees to be new: inserted without a by-id lookup, as in
+    /// <see cref="EnqueueNewAsync{TPayload}"/>.
+    /// </summary>
+    Task<IBackgroundJobArmHandle> EnqueueNewWithDeferredArmAsync<TPayload>(
+        string handlerName,
+        string jobName,
+        TPayload payload,
+        string schedule,
+        Guid newJobId,
+        Dictionary<string, object>? metadata = null,
+        JobScheduleFailurePolicy? failurePolicyOptions = null,
+        BBT.Aether.Domain.Entities.JobKind? kind = null,
+        CancellationToken cancellationToken = default)
+        => EnqueueWithDeferredArmAsync(handlerName, jobName, payload, schedule, metadata, failurePolicyOptions,
+            newJobId, kind, cancellationToken);
 }

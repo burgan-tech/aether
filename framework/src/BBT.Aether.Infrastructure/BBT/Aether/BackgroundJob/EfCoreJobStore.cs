@@ -17,7 +17,8 @@ namespace BBT.Aether.BackgroundJob;
 /// Provides persistence operations for background jobs using EF Core and integrates with UoW pattern.
 /// </summary>
 /// <typeparam name="TDbContext">The DbContext type that implements IHasEfCoreBackgroundJobs</typeparam>
-public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobArmingStore, IJobScheduledRearmStore
+public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobArmingStore, IJobScheduledRearmStore,
+    IJobInsertStore
     where TDbContext : DbContext, IHasEfCoreBackgroundJobs
 {
     private readonly IAetherDbContextProvider<TDbContext> _dbContextProvider;
@@ -89,6 +90,20 @@ public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobAr
         existingJob.ModifiedAt = DateTime.UtcNow;
 
         // SaveChanges removed - will be flushed by UoW Commit or calling code
+    }
+
+    /// <inheritdoc/>
+    public async Task InsertAsync(BackgroundJobInfo jobInfo, CancellationToken cancellationToken = default)
+    {
+        if (jobInfo == null)
+            throw new ArgumentNullException(nameof(jobInfo));
+
+        using var schemaScope = BeginConfiguredSchemaScope();
+        var dbContext = await _dbContextProvider.GetDbContextAsync(cancellationToken);
+
+        // No lookup: the caller guarantees the id is new. A duplicate fails on the primary key when the
+        // unit of work flushes (or here, if an instance with this id is already tracked).
+        await dbContext.BackgroundJobs.AddAsync(jobInfo, cancellationToken);
     }
 
     /// <inheritdoc/>
