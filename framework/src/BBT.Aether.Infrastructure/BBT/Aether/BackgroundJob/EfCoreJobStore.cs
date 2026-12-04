@@ -17,7 +17,7 @@ namespace BBT.Aether.BackgroundJob;
 /// Provides persistence operations for background jobs using EF Core and integrates with UoW pattern.
 /// </summary>
 /// <typeparam name="TDbContext">The DbContext type that implements IHasEfCoreBackgroundJobs</typeparam>
-public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobArmingStore
+public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobArmingStore, IJobScheduledRearmStore
     where TDbContext : DbContext, IHasEfCoreBackgroundJobs
 {
     private readonly IAetherDbContextProvider<TDbContext> _dbContextProvider;
@@ -610,6 +610,81 @@ public class EfCoreJobStore<TDbContext> : IJobStore, IJobRescheduleStore, IJobAr
                 .SetProperty(j => j.ArmingUntil, (DateTime?)null)
                 .SetProperty(j => j.ModifiedAt, utcNow),
                 cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<BackgroundJobInfo>> ClaimOverdueScheduledAsync(
+        DateTime overdueBefore,
+        DateTime now,
+        Guid armingToken,
+        DateTime armingUntil,
+        int batchSize,
+        CancellationToken cancellationToken = default)
+    {
+        using var schemaScope = BeginConfiguredSchemaScope();
+        var dbContext = await _dbContextProvider.GetDbContextAsync(cancellationToken);
+
+        // Only overdue rows are read: the NextRetryAt filter keeps far-future timers out of the batch.
+        var candidates = await dbContext.BackgroundJobs
+            .AsNoTracking()
+            .Where(j => j.Status == BackgroundJobStatus.Scheduled
+                        && j.Kind == JobKind.OneShot
+                        && j.NextRetryAt != null && j.NextRetryAt < overdueBefore
+                        && (j.ArmingToken == null || j.ArmingUntil < now))
+            .OrderBy(j => j.NextRetryAt)
+            .ThenBy(j => j.Id)
+            .Take(batchSize)
+            .ToListAsync(cancellationToken);
+
+        var claimed = new List<BackgroundJobInfo>(candidates.Count);
+        foreach (var job in candidates)
+        {
+            // Per-row guarded claim: the dispatcher, a cancellation or another pod may have moved the
+            // row since the read; only a row that still matches is ours.
+            var affected = await dbContext.BackgroundJobs
+                .Where(j => j.Id == job.Id
+                            && j.Status == BackgroundJobStatus.Scheduled
+                            && j.Kind == JobKind.OneShot
+                            && j.NextRetryAt != null && j.NextRetryAt < overdueBefore
+                            && (j.ArmingToken == null || j.ArmingUntil < now))
+                .ExecuteUpdateAsync(s => s
+                        .SetProperty(j => j.ArmingToken, armingToken)
+                        .SetProperty(j => j.ArmingUntil, armingUntil)
+                        .SetProperty(j => j.ModifiedAt, now),
+                    cancellationToken);
+
+            if (affected > 0)
+            {
+                job.ArmingToken = armingToken;
+                job.ArmingUntil = armingUntil;
+                claimed.Add(job);
+            }
+        }
+
+        return claimed;
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> TryReleaseScheduledRearmAsync(
+        Guid id,
+        Guid armingToken,
+        DateTime? nextRetryAt,
+        CancellationToken cancellationToken = default)
+    {
+        using var schemaScope = BeginConfiguredSchemaScope();
+        var dbContext = await _dbContextProvider.GetDbContextAsync(cancellationToken);
+        var now = DateTime.UtcNow;
+        var affected = await dbContext.BackgroundJobs
+            .Where(j => j.Id == id
+                        && j.ArmingToken == armingToken
+                        && j.Status == BackgroundJobStatus.Scheduled)
+            .ExecuteUpdateAsync(s => s
+                    .SetProperty(j => j.NextRetryAt, nextRetryAt)
+                    .SetProperty(j => j.ArmingToken, (Guid?)null)
+                    .SetProperty(j => j.ArmingUntil, (DateTime?)null)
+                    .SetProperty(j => j.ModifiedAt, now),
+                cancellationToken);
+        return affected > 0;
     }
 
     private IDisposable BeginConfiguredSchemaScope()

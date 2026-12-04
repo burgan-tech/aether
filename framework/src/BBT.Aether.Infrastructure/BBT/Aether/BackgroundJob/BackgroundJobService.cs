@@ -190,6 +190,15 @@ public sealed class BackgroundJobService(
             ExtraProperties = extraProperties
         };
 
+        // An immediate one-shot is stored Scheduled before its arm is known to have landed. Record WHEN
+        // it is due in NextRetryAt (same INSERT, no extra statement): if the arm is lost, the arming
+        // poller finds the row still Scheduled after that time and arms it again.
+        if (directly && effectiveKind == JobKind.OneShot && options.ScheduledRearmEnabled &&
+            JobDueTime.TryCompute(schedule, jobInfo.CreatedAt, out var dueAt))
+        {
+            jobInfo.NextRetryAt = dueAt;
+        }
+
         // TODO(jobs): thread failurePolicyOptions through the arming poller. The poller currently arms
         // with a default failure policy; the caller-supplied policy is not yet persisted/honored. Kept in
         // the signature so callers don't break and so a later task can wire it through ExtraProperties.

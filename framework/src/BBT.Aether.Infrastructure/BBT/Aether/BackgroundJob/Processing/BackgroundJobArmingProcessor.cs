@@ -7,6 +7,7 @@ using BBT.Aether.Clock;
 using BBT.Aether.Domain.Entities;
 using BBT.Aether.Domain.Repositories;
 using BBT.Aether.MultiSchema;
+using BBT.Aether.Telemetry;
 using BBT.Aether.Uow;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -28,7 +29,10 @@ namespace BBT.Aether.BackgroundJob.Processing;
 ///     original status (arm failed), guarded on the arming token.</item>
 /// </list>
 /// Reaper A resets expired arming claims left behind by crashed pods. Reaper B resets stale Running jobs
-/// that exceeded the visibility timeout.
+/// that exceeded the visibility timeout. The re-arm pass (when <see cref="BackgroundJobOptions.ScheduledRearmEnabled"/>
+/// and the store implements <see cref="IJobScheduledRearmStore"/>) arms one-shot jobs that are still
+/// <see cref="BackgroundJobStatus.Scheduled"/> a grace period after they were due — an immediate arm
+/// that never reached the scheduler.
 /// </summary>
 public class BackgroundJobArmingProcessor(
     IServiceScopeFactory scopeFactory,
@@ -176,6 +180,13 @@ public class BackgroundJobArmingProcessor(
                 }
             }
 
+            // RE-ARM — one-shot jobs still Scheduled well after their due time (lost immediate arm).
+            if (options.ScheduledRearmEnabled && jobStore is IJobScheduledRearmStore rearmStore)
+            {
+                await RearmOverdueScheduledAsync(
+                    uowManager, jobStore, armingStore, rearmStore, scheduler, ct);
+            }
+
             // REAPER A — reset expired arming claims left by crashed pods.
             try
             {
@@ -260,6 +271,153 @@ public class BackgroundJobArmingProcessor(
                         job.JobName, job.Id);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Arms again the one-shot jobs that are still Scheduled <see cref="BackgroundJobOptions.ScheduledRearmGracePeriod"/>
+    /// after they were due. Safe when the original arm did land: the scheduler keeps one entry per job
+    /// name (overwrite), and the dispatcher runs a job only after its atomic Scheduled→Running claim.
+    /// </summary>
+    private async Task RearmOverdueScheduledAsync(
+        IUnitOfWorkManager uowManager,
+        IJobStore jobStore,
+        IJobArmingStore armingStore,
+        IJobScheduledRearmStore rearmStore,
+        IJobScheduler scheduler,
+        CancellationToken ct)
+    {
+        var grace = options.ScheduledRearmGracePeriod > TimeSpan.Zero
+            ? options.ScheduledRearmGracePeriod
+            : TimeSpan.Zero;
+        var batchSize = options.ScheduledRearmBatchSize > 0 ? options.ScheduledRearmBatchSize : 100;
+        var leaseDuration = options.ArmingLeaseDuration > TimeSpan.Zero
+            ? options.ArmingLeaseDuration
+            : TimeSpan.FromSeconds(30);
+
+        var now = clock.UtcNow;
+        var token = Guid.NewGuid();
+        IReadOnlyList<BackgroundJobInfo> claimed;
+        try
+        {
+            await using var claimUow = uowManager.Begin(
+                new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew, IsTransactional = true });
+            claimed = await rearmStore.ClaimOverdueScheduledAsync(
+                now - grace, now, token, now.Add(leaseDuration), batchSize, ct);
+            await claimUow.CommitAsync(ct);
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            logger.LogWarning(ex, "Failed to claim overdue Scheduled jobs for re-arming; will retry next interval.");
+            return;
+        }
+
+        foreach (var job in claimed)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                // The claims' leases expire and Reaper A clears them; nothing was armed.
+                break;
+            }
+
+            if (!JobDueTime.TryComputeForScheduledRow(job, out var dueAt))
+            {
+                // No single due time (a one-shot row with a recurring-style expression): take the row out
+                // of the candidate set for good instead of reading it on every pass.
+                await ReleaseRearmClaimAsync(uowManager, rearmStore, job, token, nextRetryAt: null, ct);
+                continue;
+            }
+
+            // A row cannot have been armed before it last became Scheduled (enqueue, poller confirm, retry
+            // arm, an earlier re-arm): a retry the poller armed late is not "lost" just because its
+            // NextRetryAt is old.
+            var scheduledSince = job.ModifiedAt ?? job.CreatedAt;
+            if (dueAt < scheduledSince)
+            {
+                dueAt = scheduledSince;
+            }
+
+            if (dueAt + grace > now)
+            {
+                // Not overdue: the row only carried an earlier time (written before due times were
+                // recorded, or armed by the poller). Record the due time; no scheduler call.
+                await ReleaseRearmClaimAsync(uowManager, rearmStore, job, token, dueAt, ct);
+                continue;
+            }
+
+            var armAt = now.AddSeconds(1);
+            if (dueAt > armAt)
+            {
+                armAt = dueAt;
+            }
+
+            bool armed;
+            try
+            {
+                var payloadBytes = JobArmPayload.CreateReference(job.Payload, job.Id);
+                await scheduler.ScheduleOneShotAsync(job.HandlerName, job.JobName, armAt, payloadBytes,
+                    cancellationToken: ct);
+                armed = true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex,
+                    "Failed to re-arm overdue Scheduled job '{JobName}' (id {JobId}); will retry next interval.",
+                    job.JobName, job.Id);
+                armed = false;
+            }
+
+            // Armed: the next re-arm of this row, should this one be lost too, waits another grace period.
+            // Not armed: keep the due time so the next pass tries again.
+            var released = await ReleaseRearmClaimAsync(
+                uowManager, rearmStore, job, token, armed ? now : job.NextRetryAt, ct);
+
+            if (!armed)
+            {
+                continue;
+            }
+
+            logger.LogWarning(
+                "Re-armed background job '{JobName}' (id {JobId}, handler {HandlerName}): still Scheduled {Overdue} after its due time {DueAt:O}; its earlier arm presumably never reached the scheduler.",
+                job.JobName, job.Id, job.HandlerName, now - dueAt, dueAt);
+            BackgroundJobMetrics.RecordScheduledRearmed(job.HandlerName);
+
+            if (released is false)
+            {
+                // The row moved on while we armed it. If it ended (ran, failed, cancelled), remove the
+                // entry we just created; otherwise its fire is a no-op the dispatcher's claim refuses.
+                await CompensateTerminalArmingLossAsync(
+                    uowManager, jobStore, armingStore, scheduler, job, token, ct);
+            }
+        }
+    }
+
+    private async Task<bool?> ReleaseRearmClaimAsync(
+        IUnitOfWorkManager uowManager,
+        IJobScheduledRearmStore rearmStore,
+        BackgroundJobInfo job,
+        Guid token,
+        DateTime? nextRetryAt,
+        CancellationToken ct)
+    {
+        try
+        {
+            await using var uow = uowManager.Begin(
+                new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew, IsTransactional = true });
+            var released = await rearmStore.TryReleaseScheduledRearmAsync(job.Id, token, nextRetryAt, ct);
+            await uow.CommitAsync(ct);
+            return released;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex,
+                "Failed to release the re-arm claim of background job '{JobName}' (id {JobId}); the claim lease will expire and the reaper will clear it.",
+                job.JobName, job.Id);
+            return null;
         }
     }
 

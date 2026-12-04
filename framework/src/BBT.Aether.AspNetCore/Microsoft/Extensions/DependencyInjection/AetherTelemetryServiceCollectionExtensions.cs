@@ -223,6 +223,7 @@ public static class AetherTelemetryServiceCollectionExtensions
                     metrics.AddProcessInstrumentation();
                 
                 metrics.AddMeter("BBT.Aether.Aspects");
+                metrics.AddMeter("BBT.Aether.Infrastructure");
 
                 foreach (var m in opts.Metrics.AdditionalMeters)
                 {
