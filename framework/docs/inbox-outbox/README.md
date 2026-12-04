@@ -91,6 +91,13 @@ public class Order : AuditedAggregateRoot<Guid>
 The event is serialized and stored in `OutboxMessages` inside the same transaction that
 commits the `Order`. No broker call happens during the request.
 
+In a **non-transactional** UoW there is no such transaction: business rows auto-commit when
+they are saved and the outbox rows are written at the UoW commit. To make an outbox row commit
+with the business rows there, publish inside a
+[transactional section](../unit-of-work/README.md#transactional-section) — the outbox context is
+enlisted in the section's transaction (it must use the same connection string as the business
+context).
+
 ### Publishing directly
 
 ```csharp

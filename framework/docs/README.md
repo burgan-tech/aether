@@ -40,7 +40,7 @@ app.Run();
 | [Result Pattern](result-pattern/README.md) | Type-safe error handling, railway-oriented programming |
 | [Repository Pattern](repository-pattern/README.md) | Clean data access abstraction with EF Core |
 | [Multi-Schema](multi-schema/README.md) | Dynamic schema resolution for multi-tenant apps |
-| [Unit of Work](unit-of-work/README.md) | Transaction management with `[UnitOfWork]` attribute |
+| [Unit of Work](unit-of-work/README.md) | Transaction management with `[UnitOfWork]` attribute; transactional sections inside a non-transactional UoW |
 
 ### Domain-Driven Design
 

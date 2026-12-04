@@ -202,6 +202,14 @@ poller or inline scheduler arming attempts, handler work, and outcome recording 
 boundaries. No scheduler call or handler execution runs inside the caller's enqueue transaction (which also
 avoids nested-UoW / shared-DbContext collisions).
 
+In a **non-transactional** ambient UoW the job row is saved at the UoW commit, apart from the business
+writes. Enqueue inside a [transactional section](../unit-of-work/README.md#transactional-section) to commit
+the row with them: the job context is enlisted in the section's transaction (same connection string required).
+The inline arm of `directly: true` still waits for the UoW commit, and a section that rolls back discards it.
+Between the section commit and that arm a process crash leaves the row `Scheduled` without a scheduler entry —
+the same window as any `directly: true` enqueue (see below); prefer `directly: false` when the poller must be
+the backstop.
+
 To enqueue a job that must survive a caller rollback, enqueue it outside that transaction (manage the UoW
 boundary yourself).
 

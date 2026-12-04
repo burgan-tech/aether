@@ -263,7 +263,88 @@ This timing applies without an opt-in flag. Dispatch/outbox failures propagate f
 `CommitAsync`, and successful events are cleared only after their delivery path succeeds.
 Because there is no shared transaction, a process failure can occur after a business write
 but before its outbox write. Aether guarantees commit-boundary dispatch, not atomicity between
-non-transactional business and outbox writes.
+non-transactional business and outbox writes. When a few writes of a non-transactional UoW must
+commit together, open a [transactional section](#transactional-section) around them.
+
+## Transactional section
+
+A non-transactional UoW holds no connection, which is what you want around slow work (external
+calls, long task chains). Sometimes a short stretch of it still has to be atomic across several
+DbContexts of the same database — for example a state change, its outbox event and its
+background-job row. A **transactional section** gives that stretch one connection and one
+transaction without making the whole UoW transactional:
+
+```csharp
+await using var uow = uowManager.Begin(
+    new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew });   // non-transactional
+
+// ... slow work, auto-committing reads/writes on pooled connections ...
+
+await using (var section = await uow.BeginTransactionalSectionAsync())  // ITransactionalSectionSource
+{
+    var db = await orderContextProvider.GetDbContextAsync();
+    db.Orders.Update(order);
+    await eventBus.PublishAsync(new OrderShipped(order.Id));               // OutboxMessages row
+    await jobs.EnqueueAsync("Remind", jobName, payload, "@once");          // BackgroundJobs row
+
+    await section.CommitAsync();   // SaveChanges on every context + COMMIT, all or nothing
+}                                  // dispose without CommitAsync = ROLLBACK
+
+await uow.CommitAsync();           // OnCompleted handlers run here, as before
+```
+
+`BeginTransactionalSectionAsync` is an `IUnitOfWork` extension; it works on the ambient UoW
+(`IUnitOfWorkManager.Current`) and throws `NotSupportedException` for a UoW that is not an
+`ITransactionalSectionSource` (e.g. a suppressed scope).
+
+**How it works (non-transactional root).** The section opens one connection and one transaction
+(`isolationLevel` argument, else `UnitOfWorkOptions.IsolationLevel`, else `ReadCommitted`) with
+the first context it enlists — at `Begin` when the UoW already has contexts, otherwise lazily, so
+an empty section costs nothing. Every context the UoW has materialized, and every context it
+creates while the section is open, is moved onto that connection and transaction
+(`Database.SetDbConnection` + `UseTransaction`). The outbox store and the EF job store resolve
+their context through the ambient UoW, so `IDistributedEventBus.PublishAsync(..., useOutbox: true)`
+and `IBackgroundJobService.EnqueueAsync(...)` inside the section write their rows into it.
+`CommitAsync` saves every context with pending changes and commits; afterwards each context is
+back on its own connection string (a pooled connection per operation) and the section's
+connection returns to the pool. The UoW's own `CommitAsync` finds the section's rows already
+saved and writes nothing again.
+
+**Requirements.** Every context in the section must use the **same connection string**
+(compared key by key with `DbConnectionStringBuilder.EquivalentTo`): one connection, no
+distributed transaction. A context on another connection string is refused with
+`InvalidOperationException` — at `Begin` before anything is opened, or when it is created
+inside the section (the section itself stays usable). Two strings that reach the same database
+but differ in any key (`Application Name`, `Maximum Pool Size`, ...) count as different. A
+context that has an open connection or a transaction of its own (`Database.BeginTransaction`)
+cannot be enlisted either.
+
+**Rollback.** Disposing without `CommitAsync`, or a failing `CommitAsync` (which rolls back and
+rethrows), rolls the transaction back and puts change tracking back to the section's start as far
+as EF Core allows: entities that entered tracking during the section are detached; entities that
+had a pending insert/update/delete at the start get that state back (the write is pending again,
+so the UoW commit still performs it). Property values are **not** restored: an entity that was
+`Unchanged` at the start and was modified and saved inside the section stays `Unchanged` with its
+new values — reload it or `ChangeTracker.Clear()` the context if you keep using it. Domain events
+that `SaveChanges` buffered during the section and `OnCompleted` handlers registered during it
+(e.g. the inline arm of `EnqueueAsync(directly: true)`) are discarded with it.
+
+**Rules.**
+
+- One open section per UoW (a participating `Required` scope shares its root's section); a second
+  `Begin…` throws. Sections run one after another.
+- The UoW's `CommitAsync` throws while a section is open; `SaveChangesAsync` is allowed and writes
+  inside the section. `RollbackAsync`/disposal of the UoW roll an open section back.
+- Domain events buffered by the UoW are still dispatched at the UoW commit, not by the section;
+  publish through `IDistributedEventBus` inside the section when the event must commit with it.
+- `OnCompleted` handlers keep running after the UoW commits, not after the section.
+- On a **transactional** root the section is *joined* (`IsJoined == true`): no connection or
+  transaction of its own, `CommitAsync` only saves into the root transaction, disposal without
+  commit changes nothing. Callers can use the API without knowing the UoW's shape.
+
+Covered by
+[`TransactionalSectionTests`](../../test/BBT.Aether.Postgres.Tests/TransactionalSectionTests.cs)
+(PostgreSQL) and the lifecycle unit tests of the same name in `BBT.Aether.Infrastructure.Tests`.
 
 ## Guardrail errors
 
@@ -275,6 +356,10 @@ non-transactional business and outbox writes.
 | `Invalid PostgreSQL identifier: X` | The active schema name fails PostgreSQL identifier validation before it enters command text. |
 | `A transactional Required UnitOfWork cannot join a non-transactional outer UnitOfWork.` | The inner operation requested a transaction that the existing root cannot acquire; use `RequiresNew`. |
 | `DbContext is bound to schema 'A', but current schema is 'B'.` | A QualifiedNames context/query crossed schema scopes; resolve it again in the current scope. |
+| `A transactional section is already open in this unit of work; sections do not nest.` | `BeginTransactionalSectionAsync` while a section of the same root is open. |
+| `Cannot commit a unit of work while a transactional section is open; ...` | The UoW was committed before its section was committed or disposed. |
+| `Cannot enlist DbContext 'X' (schema 's') in a transactional section: it uses a different connection string than ...` | Two contexts of one section are configured with different connection strings. |
+| `Cannot enlist DbContext 'X' (schema 's') in a transactional section: it already has a transaction of its own.` / `...: its connection is open.` | A context was put into its own transaction or opened manually before the section. |
 
 ## Programmatic helpers
 
