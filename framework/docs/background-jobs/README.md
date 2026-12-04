@@ -111,6 +111,9 @@ services.AddAetherBackgroundJob<MyDbContext>(o =>
     o.RetryBaseDelay = TimeSpan.FromSeconds(30);  // exponential backoff base
     o.ArmingInterval = TimeSpan.FromSeconds(10);  // poller interval
     o.ArmingBatchSize = 100;                       // max jobs armed per pass
+    o.ScheduledRearmEnabled = true;                // re-arm one-shots whose immediate arm was lost
+    o.ScheduledRearmGracePeriod = TimeSpan.FromMinutes(5); // ... once this long past their due time
+    o.ScheduledRearmBatchSize = 100;               // max overdue Scheduled rows examined per pass
     o.AddHandler<SendEmailJobHandler>();           // handler name defaults to the type name
     o.AddHandler<GenerateReportJobHandler>("GenerateReport"); // or supply an explicit name
 })
@@ -206,9 +209,9 @@ In a **non-transactional** ambient UoW the job row is saved at the UoW commit, a
 writes. Enqueue inside a [transactional section](../unit-of-work/README.md#transactional-section) to commit
 the row with them: the job context is enlisted in the section's transaction (same connection string required).
 The inline arm of `directly: true` still waits for the UoW commit, and a section that rolls back discards it.
-Between the section commit and that arm a process crash leaves the row `Scheduled` without a scheduler entry —
-the same window as any `directly: true` enqueue (see below); prefer `directly: false` when the poller must be
-the backstop.
+If a process crash hits between the section commit and that arm, the row stays `Scheduled` without a scheduler
+entry, the same window as any `directly: true` enqueue. For a one-shot job the poller re-arms it once the grace
+period has passed (see [Lost immediate arms](#lost-immediate-arms)). For a recurring job use `directly: false`.
 
 To enqueue a job that must survive a caller rollback, enqueue it outside that transaction (manage the UoW
 boundary yourself).
@@ -228,9 +231,38 @@ await jobs.EnqueueAsync("SendEmail", jobName, payload, "@daily", directly: true)
   after the caller's commit (a rollback still discards everything — nothing is armed).
 - Without an ambient UoW, the scheduler call runs only after enqueue's own `RequiresNew` UoW commits.
 - If the scheduler call throws, the service makes a **best-effort** `Scheduled → Pending` recovery so the poller
-  can retry. A process crash, cancellation, or recovery failure can leave the row `Scheduled` without a
-  scheduler entry; the poller does not claim `Scheduled` rows. Prefer the default `directly: false` path when
-  durable poller-first registration is required.
+  can retry.
+- A process crash between the commit and the scheduler call, a cancellation, or a failed recovery leaves the row
+  `Scheduled` with no scheduler entry. For **one-shot** jobs the poller recovers this (see
+  [Lost immediate arms](#lost-immediate-arms)). A **recurring** job enqueued with `directly: true` is not
+  recovered: use the default `directly: false` for recurring jobs.
+
+### Lost immediate arms
+
+An immediate one-shot records **when it is due** in `NextRetryAt`, inside the same INSERT that stores the row,
+so this costs no extra statement. An ISO instant is due at that instant; a duration (`PT30S`, `00:00:30`) is due
+that long after the row was created.
+
+On every pass (`ScheduledRearmEnabled`, default `true`), the arming poller looks for one-shot rows that are still
+`Scheduled` `ScheduledRearmGracePeriod` (default 5 minutes) after their due time and arms them again with
+`ScheduleOneShotAsync`:
+- The poller reads only overdue rows (`Status = Scheduled AND Kind = OneShot AND NextRetryAt < now - grace`), in
+  batches of `ScheduledRearmBatchSize`.
+- It claims each row with the arming token, the same way it claims `Pending` rows, in the fixed `Schema`.
+- Each re-arm logs a warning and increments the `aether.background_job.scheduled_rearmed` counter (meter
+  `BBT.Aether.Infrastructure`, tag `job.handler_name`).
+- After a re-arm, `NextRetryAt` is set to the re-arm time, so a row that is still not delivered is armed again
+  only after another grace period.
+- A row that only looks overdue, because it was written before this feature or armed by the poller, gets its
+  real due time recorded instead. The scheduler is not called for it.
+
+Re-arming a job whose first arm did land cannot run it twice:
+- The scheduler keeps one entry per job name: Aether always schedules with `overwrite: true`.
+- Dapr delivers jobs at least once anyway, so the dispatcher already runs a job only after its atomic
+  `Scheduled → Running` claim. Every other delivery finds the row `Running` or finished and is skipped.
+
+Choose a grace period well above the scheduler's delivery latency plus its delivery retries. Within the grace
+period nothing changes from the behaviour without this feature.
 
 ## Job management
 
